@@ -1,0 +1,111 @@
+import serial
+import time
+import sys
+
+# --- CONFIGURATION ---
+MKS_PORT   = '/dev/ttyUSB1'  
+BAUD_RATE  = 115200
+
+# Direction: -1 (Negative/Left), 1 (Positive/Right)
+X_DIR = -1 
+Y_DIR = -1 
+
+class HomingController:
+    def __init__(self):
+        print("[INIT] Connecting to MKS DLC32...")
+        try:
+            self.mks = serial.Serial(MKS_PORT, BAUD_RATE, timeout=1)
+            time.sleep(2)
+            self.mks.flushInput()
+            
+            # Wake up & Unlock
+            self.mks.write(b"\r\n\r\n")
+            time.sleep(1)
+            self.mks.write(b"$X\n") 
+            time.sleep(0.5)
+            self.mks.flushInput()
+            
+            # --- FORCE SETTINGS ---
+            # Ensure Limits are ON ($21=1)
+            # Ensure Logic matches your hardware ($5=0 for NC, $5=1 for NO)
+            # You said your logic is 0, so we set it here:
+            print("[INIT] Forcing Switch Logic $5=0...")
+            self.mks.write(b"$21=1\n") 
+            self.mks.write(b"$5=0\n") 
+            time.sleep(0.5)
+            
+            print("[INIT] Ready to Home.")
+            
+        except Exception as e:
+            print(f"[ERROR] Connection Failed: {e}")
+            sys.exit()
+
+    def check_switch_status(self):
+        """Checks if any switch is ALREADY pressed before moving."""
+        self.mks.write(b"?\n")
+        time.sleep(0.1)
+        if self.mks.in_waiting > 0:
+            line = self.mks.readline().decode('utf-8', errors='ignore').strip()
+            if "Pn:" in line:
+                return line # Returns the string causing the error (e.g., Pn:X)
+        return None
+
+    def wait_for_alarm_or_idle(self):
+        while True:
+            self.mks.write(b"?\n") 
+            if self.mks.in_waiting > 0:
+                line = self.mks.readline().decode('utf-8', errors='ignore').strip()
+                if "ALARM" in line or "Hard limit" in line: return "ALARM"
+                if "Idle" in line: return "IDLE"
+            time.sleep(0.1)
+
+    def home_axis_group(self, axis_name, axes_command, backoff_command, zero_command):
+        # --- PRE-CHECK ---
+        status = self.check_switch_status()
+        if status:
+            print(f"\n!!! CRITICAL ERROR: Switch already triggered: {status} !!!")
+            print(f"!!! {axis_name} cannot move because the board thinks the switch is hit.")
+            print("!!! Fix your wiring or change $5 setting.")
+            return # Skip this move
+
+        print(f" -> Homing {axis_name}: Moving towards switch ({axes_command})...")
+        
+        self.mks.write(b"G91\n") 
+        self.mks.write((f"G1 {axes_command} F500\n").encode()) 
+        
+        result = self.wait_for_alarm_or_idle()
+        
+        if result == "ALARM":
+            print(f"   >>> {axis_name} LIMIT HIT! <<<")
+            time.sleep(1)
+            print("   -> Unlocking and Backing off...")
+            self.mks.write(b"$X\n") 
+            time.sleep(0.5)
+            self.mks.write(b"G91\n") 
+            self.mks.write((f"G0 {backoff_command}\n").encode()) 
+            time.sleep(1)
+            
+            print("   -> Setting Zero Position...")
+            self.mks.write((f"G10 L20 P1 {zero_command}\n").encode())
+            self.mks.write(b"G90\n") 
+            print("   -> Done.\n")
+        else:
+            print("   [WARNING] Movement finished without hitting switch.\n")
+            self.mks.write(b"G90\n") 
+
+    def run_homing_sequence(self):
+        print("--- STARTING HOMING ---")
+        
+        # 1. Gantry (Y/Z)
+        dist = 2000 * Y_DIR
+        back = 5 * -Y_DIR
+        self.home_axis_group("Gantry (Y/Z)", f"Y{dist} Z{dist}", f"Y{back} Z{back}", "Y0 Z0")
+
+        # 2. Carriage (X)
+        dist = 2000 * X_DIR
+        back = 5 * -X_DIR
+        self.home_axis_group("Carriage (X)", f"X{dist}", f"X{back}", "X0")
+
+if __name__ == "__main__":
+    homer = HomingController()
+    homer.run_homing_sequence()
